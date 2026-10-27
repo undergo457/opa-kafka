@@ -10,14 +10,49 @@
 
 ## Architecture
 
+```mermaid
+flowchart LR
+  user(["Browser user"])
+  svc(["OIDC client<br>service account"])
+  localc(["Local client<br>SCRAM account"])
+
+  subgraph corp["Corporate IdP"]
+    kc["Keycloak<br>realm corp"]
+  end
+
+  subgraph uis["Web UIs"]
+    kafbat["Kafbat UI"]
+    akhq["AKHQ"]
+    klaw["Klaw"]
+  end
+
+  subgraph kafka["Kafka 4.2"]
+    oidc["OIDC listener :9092<br>OAUTHBEARER"]
+    local["LOCAL listener :9094<br>SCRAM-SHA-512"]
+    authz["OpaAuthorizer<br>(patched plugin)"]
+  end
+
+  subgraph policy["OPA"]
+    opa["kafka.authz / akhq.claims"]
+    data[("data.local_accounts<br>(git)")]
+  end
+
+  user -->|"OIDC login"| kc
+  user --> kafbat & akhq & klaw
+  svc -->|"client_credentials"| kc
+  svc -->|"token"| oidc
+  localc --> local
+  kafbat & akhq -->|"backend account<br>kafka-ui-backend"| oidc
+  klaw -->|"SCRAM klaw"| local
+  oidc -.->|"JWKS"| kc
+  oidc & local --> authz
+  authz -->|"allow?"| opa
+  akhq -->|"REST claim provider"| opa
+  opa --> data
+  opa -.->|"mode A: http.send<br>read-only client"| kc
 ```
- browser ──OIDC──► Keycloak (corp)  ◄─────────── mode A: http.send, read-only client
-    │                    │ JWKS
- Kafbat / AKHQ / Klaw    ▼
-    │ backend account   Kafka 4.2 ── OpaAuthorizer ──► OPA ── data.local_accounts (git)
-    ▼                    ▲    ▲                         ▲
- kafka:9092 (OIDC) ──────┘    └── kafka:9094 (LOCAL, SCRAM)    AKHQ REST claim provider
-```
+
+Solid arrows are request paths. Dashed arrows are lookups. In mode B the groups arrive inside the OPA input instead of through the dashed `http.send` lookup.
 
 | Listener | Port | Auth | Principal → identity source |
 |---|---|---|---|
@@ -59,15 +94,33 @@ The upstream `opa-kafka-plugin` serializes the principal as `{principalType, nam
 
 **Recommendation:** use B if the corp IdP will put a `groups` claim in tokens for our clients. It has no runtime dependency and no broad read grant on the IdP. Use A when the IdP team refuses group claims or tokens get too large. A also suits short-lived interactive users, where fresh groups matter more.
 
-Details of the patch, in [kafka/opa-plugin/patches/0001-forward-jwt-claims.patch](../kafka/opa-plugin/patches/0001-forward-jwt-claims.patch):
-- `ClaimsKafkaPrincipal` includes the claims in `equals`/`hashCode`, so the decision cache separates sessions that have different groups.
-- `ClaimsPrincipalBuilder` also implements `KafkaPrincipalSerde`, so claims survive requests forwarded to the KRaft controller, such as CreateTopics.
-- `OpaAuthorizer` no longer copies the principal into a plain `KafkaPrincipal`, and it emits `claims`.
-- The plugin is pinned to upstream commit `977e4ad` and built against Kafka 4.2.1 and Jackson 2.21.2. Upstream builds against 4.0.0 and Jackson 2.16, which fails at runtime on 4.2.
+The patch is described file by file, with the reasons and maintenance steps, in [kafka/opa-plugin/README.md](../kafka/opa-plugin/README.md). In short:
+- Claims are added to the principal and included in the decision-cache key.
+- They survive forwarding to the KRaft controller.
+- The plugin is built against Kafka 4.2.1 and Jackson 2.21.2. Upstream's 4.0.0 and Jackson 2.16 build fails at runtime on 4.2.
 
 ## Local accounts
 
 SCRAM credentials are created at storage format time or with `kafka-configs`. Their entitlements live in `opa/data/local_accounts/data.json`, reviewed in git. They are only valid on the LOCAL listener, so a local name can't borrow an OIDC identity. Requests forwarded to the controller lose the listener name, so local names take precedence there and must never match a corporate username.
+
+### Why separate listeners for OIDC and local accounts
+
+Kafka can accept OAUTHBEARER and SCRAM on one listener: `sasl.enabled.mechanisms=OAUTHBEARER,SCRAM-SHA-512` with a JAAS config per mechanism. We still use two ports (`9092` OIDC, `9094` LOCAL), because **the OPA input doesn't say which SASL mechanism authenticated the principal**. The plugin sends `listenerName` and the principal's name and type, but not the mechanism. On a shared listener, `alice` over SCRAM and `alice` over OAUTHBEARER would look the same to OPA:
+
+1. **A local account could inherit corporate groups.** In `keycloak-api` mode OPA looks every name up in Keycloak. A SCRAM account created with the name of a corp user or service account, e.g. `service-account-svc-abc-a1000`, would get that identity's `/TENANT` and `/SEC` groups. SCRAM names are chosen by Kafka admins, Keycloak names by the corp IdP. Nothing coordinates the two.
+2. **There's no unambiguous source of truth.** A name present in both `local_accounts` and Keycloak would be resolved by whichever rule the policy checks first, without anyone noticing.
+
+With separate listeners the rule is structural: LOCAL reads only `data.local_accounts`, and OIDC reads only Keycloak or token claims. A name can never be granted by both, and each kind of access can be exposed, firewalled or turned off independently. The remaining gap is requests forwarded to the KRaft controller, which arrive with `listenerName=CONTROLLER`. That's why local names must not match corporate usernames.
+
+Options if a single listener is ever required:
+
+| Option | How | Trade-off |
+|---|---|---|
+| Naming convention | Local accounts must start with `local-`. OPA never looks `local-*` up in Keycloak and never looks other names up in `local_accounts` | No code, but relies on the corp IdP never issuing a `local-*` username, which we don't control |
+| Mechanism in the principal (extra patch) | Extend the patched plugin to send the SASL mechanism to OPA, and select the identity source by mechanism. Described in [kafka/opa-plugin/README.md](../kafka/opa-plugin/README.md#optional-patch-not-implemented-sasl-mechanism-in-the-principal) | Watertight, and also fixes the controller-forwarding gap. But it's more fork code, and the patched principal builder becomes mandatory |
+| `token-claims` mode only | Only OAUTHBEARER principals carry `claims`. Treat "claims present" as OIDC and "absent" as local | Works only with the patched plugin in `token-claims` mode. In `keycloak-api` mode there's still nothing to tell them apart |
+
+**Decision:** keep separate listeners. It's the only option that is both watertight and needs no extra code.
 
 ## UIs
 

@@ -14,6 +14,8 @@ Our model: topics `<tenant>.<sec_level>.<name>`; a user sees a topic only if the
 - **Paid-only for what we need:** Redpanda Console (OIDC and RBAC both need an enterprise licence; but it has impersonation), Kpow (RBAC, masking, audit are Enterprise; SSO "coming soon" in Community), Lenses (RBAC/SSO tier **unverified**, Community is 2 users / 2 clusters).
 - **Drop/flag:** Kafdrop (no built-in auth at all), Kouncil (GitHub repo is archived and read-only), Klaw (governance workflow portal, not a data browser; v2.10.6, 2026-09-16; deployed here but no SSO auto-provisioning or group mapping, see [its limitations](../ui/klaw/README.md#known-limitations)).
 
+For the two deployed UIs side by side (measured results, enforcement mechanics, features), see [kafbat-vs-akhq.md](kafbat-vs-akhq.md).
+
 Ranking for this project: 1) AKHQ (dynamic), 2) Kafbat UI (static, generated config), 3) Conduktor Community (evaluate), 4) paid options only if identity passthrough is required (Redpanda Console).
 
 ## 2. Security comparison matrix

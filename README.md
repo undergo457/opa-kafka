@@ -7,7 +7,7 @@ Local environment for Kafka 4.2 where topic access is decided by OPA from corpor
 - Access rule: tenant matches **and** the level is one of the account's `/SEC` groups → produce, consume, describe. Creating, deleting or altering a topic also needs `TENANT_ADMIN`. Consumer groups and transactional IDs must start with `<TENANT>.`.
 - Keycloak stands in for a corporate IdP we don't control. [docs/corp-keycloak-requests.md](docs/corp-keycloak-requests.md) lists what we'd ask that team for.
 
-See [docs/design.md](docs/design.md) for the architecture and [docs/ui-comparison.md](docs/ui-comparison.md) for the UI review.
+See [docs/design.md](docs/design.md) for the architecture and [docs/ui-comparison.md](docs/ui-comparison.md) for the UI review ([Kafbat vs AKHQ](docs/kafbat-vs-akhq.md) head-to-head).
 
 ## Components
 
@@ -15,7 +15,7 @@ See [docs/design.md](docs/design.md) for the architecture and [docs/ui-compariso
 |---|---|---|
 | Keycloak 26.4 | http://keycloak.localhost:8180 (admin `kcadmin`/`kcadmin`) | Corp IdP stand-in, realm `corp` |
 | OPA 1.21 | http://localhost:8181 (decision endpoints only) | Kafka authorizer + AKHQ claim provider |
-| Kafka 4.2.1 (KRaft) | `kafka:9092` OIDC, `kafka:9094` local SCRAM | OPA authorizer (built from source + patch) |
+| Kafka 4.2.1 (KRaft) | `kafka:9092` OIDC, `kafka:9094` local SCRAM | OPA authorizer (built from source + [patch](kafka/opa-plugin/README.md)) |
 | Kafbat UI 1.5.0 | http://localhost:8281 | OIDC + static RBAC |
 | AKHQ 0.28.0 | http://localhost:8282 | OIDC + roles computed by OPA |
 | Klaw 2.10.6 | http://localhost:8283 | Governance portal, OIDC login |
@@ -59,7 +59,7 @@ docker compose exec kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server kaf
 docker compose restart opa
 ```
 
-Local accounts work only on the LOCAL listener, and OIDC identities only on the OIDC listener. Local account names must not match corporate usernames, because requests forwarded to the KRaft controller lose the listener name and the local name wins.
+Local accounts work only on the LOCAL listener, and OIDC identities only on the OIDC listener. Local account names must not match corporate usernames, because requests forwarded to the KRaft controller lose the listener name and the local name wins. The two can't share one port, because OPA isn't told which login method was used. See [why separate listeners](docs/design.md#why-separate-listeners-for-oidc-and-local-accounts).
 
 ## Tests
 
@@ -74,11 +74,12 @@ scripts/ui-check.sh                                                             
 ```
 docker-compose.yml  .env
 kafka/      Dockerfile (builds opa-kafka-plugin + patch), server.properties, start.sh, client configs
+            opa-plugin/README.md: what the plugin patch changes and why
 keycloak/   realm-corp.json
 opa/        policy/{identity,kafka/authz,akhq/claims,system/authz}.rego + tests, data/local_accounts
 ui/         akhq/, kafbat/, klaw/, NOTES.md
 scripts/    e2e.sh, ui-check.sh
-docs/       design.md, contracts.md, ui-comparison.md, corp-keycloak-requests.md
+docs/       design.md, contracts.md, ui-comparison.md, kafbat-vs-akhq.md, corp-keycloak-requests.md
 ```
 
 Dev-only secrets are in `.env` and the realm file. Every listener is plaintext; add TLS before using this anywhere else.
