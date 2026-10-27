@@ -1,0 +1,252 @@
+diff --git a/build.gradle b/build.gradle
+index 9b910ad..1aec967 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -21,19 +21,23 @@ repositories {
+     mavenCentral()
+ }
+ 
++def kafkaVersion = findProperty('kafkaVersion') ?: '4.0.0'
++// must match the jackson-databind shipped with Kafka (the Scala module checks it at runtime)
++def jacksonVersion = findProperty('jacksonVersion') ?: '2.16.2'
++
+ // See versions used in Kafka here https://github.com/apache/kafka/blob/4.0.0/gradle/dependencies.gradle
+ dependencies {
+-    compileOnly group: 'org.apache.kafka', name: 'kafka_2.13', version: '4.0.0'
++    compileOnly group: 'org.apache.kafka', name: 'kafka_2.13', version: kafkaVersion
+     compileOnly group: 'com.typesafe.scala-logging', name: 'scala-logging_2.13', version: '3.9.5'
+-    implementation group: 'com.fasterxml.jackson.module', name: 'jackson-module-scala_2.13', version: '2.16.2'
++    implementation group: 'com.fasterxml.jackson.module', name: 'jackson-module-scala_2.13', version: jacksonVersion
+     implementation group: 'com.github.ben-manes.caffeine', name: 'caffeine', version: '3.2.0'
+ 
+     testImplementation group: 'org.scalatest', name: 'scalatest_2.13', version: '3.2.17'
+     testImplementation group: 'org.scalatestplus', name: 'junit-4-13_2.13', version: '3.2.17.0'
+     testImplementation group: 'junit', name: 'junit', version: '4.12'
+     testImplementation group: 'org.apache.logging.log4j', name: 'log4j-slf4j-impl', version: '2.14.0'
+-    testImplementation group: 'org.apache.kafka', name: 'kafka_2.13', version: '4.0.0'
+-    testImplementation group: 'org.apache.kafka', name: 'kafka-server', version: '4.0.0'
++    testImplementation group: 'org.apache.kafka', name: 'kafka_2.13', version: kafkaVersion
++    testImplementation group: 'org.apache.kafka', name: 'kafka-server', version: kafkaVersion
+     testImplementation group: 'com.typesafe.scala-logging', name: 'scala-logging_2.13', version: '3.9.5'
+ }
+ 
+diff --git a/src/main/java/org/openpolicyagent/kafka/ClaimsKafkaPrincipal.java b/src/main/java/org/openpolicyagent/kafka/ClaimsKafkaPrincipal.java
+new file mode 100644
+index 0000000..ff13410
+--- /dev/null
++++ b/src/main/java/org/openpolicyagent/kafka/ClaimsKafkaPrincipal.java
+@@ -0,0 +1,43 @@
++package org.openpolicyagent.kafka;
++
++import java.util.Collections;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Objects;
++import org.apache.kafka.common.security.auth.KafkaPrincipal;
++
++/**
++ * A KafkaPrincipal that also carries selected JWT claims (currently only {@code groups}).
++ * Claims take part in equals/hashCode so that the authorizer decision cache never mixes
++ * decisions between sessions of the same user with different claims.
++ */
++public class ClaimsKafkaPrincipal extends KafkaPrincipal {
++    private final Map<String, Object> claims;
++
++    public ClaimsKafkaPrincipal(String principalType, String name, Map<String, Object> claims) {
++        super(principalType, name);
++        this.claims = Collections.unmodifiableMap(new LinkedHashMap<>(claims));
++    }
++
++    public Map<String, Object> getClaims() {
++        return claims;
++    }
++
++    @SuppressWarnings("unchecked")
++    public List<String> getGroups() {
++        Object g = claims.get("groups");
++        return g == null ? Collections.emptyList() : (List<String>) g;
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        return super.equals(o) && o instanceof ClaimsKafkaPrincipal
++                && claims.equals(((ClaimsKafkaPrincipal) o).claims);
++    }
++
++    @Override
++    public int hashCode() {
++        return Objects.hash(super.hashCode(), claims);
++    }
++}
+diff --git a/src/main/java/org/openpolicyagent/kafka/ClaimsPrincipalBuilder.java b/src/main/java/org/openpolicyagent/kafka/ClaimsPrincipalBuilder.java
+new file mode 100644
+index 0000000..9a47ff4
+--- /dev/null
++++ b/src/main/java/org/openpolicyagent/kafka/ClaimsPrincipalBuilder.java
+@@ -0,0 +1,95 @@
++package org.openpolicyagent.kafka;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Base64;
++import java.util.Collections;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import javax.security.sasl.SaslServer;
++import org.apache.kafka.common.errors.SerializationException;
++import org.apache.kafka.common.security.auth.AuthenticationContext;
++import org.apache.kafka.common.security.auth.KafkaPrincipal;
++import org.apache.kafka.common.security.auth.KafkaPrincipalBuilder;
++import org.apache.kafka.common.security.auth.KafkaPrincipalSerde;
++import org.apache.kafka.common.security.auth.SaslAuthenticationContext;
++import org.apache.kafka.common.security.authenticator.DefaultKafkaPrincipalBuilder;
++import org.apache.kafka.common.security.oauthbearer.OAuthBearerToken;
++
++/**
++ * Principal builder that copies the {@code groups} claim of an OAUTHBEARER JWT into the principal,
++ * so that the authorizer can forward it to OPA. Everything else is delegated to the default builder.
++ * The token has already been validated by the SASL server when this runs; it is only decoded here.
++ */
++public class ClaimsPrincipalBuilder implements KafkaPrincipalBuilder, KafkaPrincipalSerde {
++    private static final String TOKEN_PROPERTY = "OAUTHBEARER.token";
++    private static final ObjectMapper MAPPER = new ObjectMapper();
++    // DefaultPrincipalData bytes start with a 0x00 version byte, ours with '{'
++    private static final byte JSON_MARKER = '{';
++
++    private final DefaultKafkaPrincipalBuilder delegate = new DefaultKafkaPrincipalBuilder(null, null);
++
++    @Override
++    public KafkaPrincipal build(AuthenticationContext context) {
++        KafkaPrincipal base = delegate.build(context);
++        if (context instanceof SaslAuthenticationContext) {
++            SaslServer server = ((SaslAuthenticationContext) context).server();
++            if ("OAUTHBEARER".equals(server.getMechanismName())) {
++                Object token = server.getNegotiatedProperty(TOKEN_PROPERTY);
++                if (token instanceof OAuthBearerToken) {
++                    List<String> groups = decodeGroups(((OAuthBearerToken) token).value());
++                    return new ClaimsKafkaPrincipal(base.getPrincipalType(), base.getName(),
++                            Collections.singletonMap("groups", groups));
++                }
++            }
++        }
++        return base;
++    }
++
++    /** Extracts the {@code groups} array from the payload of a compact JWT (no signature check). */
++    static List<String> decodeGroups(String jwt) {
++        List<String> groups = new ArrayList<>();
++        try {
++            String[] parts = jwt.split("\\.");
++            JsonNode node = MAPPER.readTree(Base64.getUrlDecoder().decode(parts[1])).path("groups");
++            if (node.isArray()) node.forEach(g -> groups.add(g.asText()));
++        } catch (IOException | RuntimeException e) {
++            throw new IllegalStateException("Cannot decode JWT claims", e);
++        }
++        return groups;
++    }
++
++    @Override
++    public byte[] serialize(KafkaPrincipal principal) throws SerializationException {
++        if (!(principal instanceof ClaimsKafkaPrincipal)) return delegate.serialize(principal);
++        Map<String, Object> m = new LinkedHashMap<>();
++        m.put("type", principal.getPrincipalType());
++        m.put("name", principal.getName());
++        m.put("tokenAuthenticated", principal.tokenAuthenticated());
++        m.put("claims", ((ClaimsKafkaPrincipal) principal).getClaims());
++        try {
++            return MAPPER.writeValueAsBytes(m);
++        } catch (IOException e) {
++            throw new SerializationException("Failed to serialize principal", e);
++        }
++    }
++
++    @Override
++    @SuppressWarnings("unchecked")
++    public KafkaPrincipal deserialize(byte[] bytes) throws SerializationException {
++        if (bytes.length == 0 || bytes[0] != JSON_MARKER) return delegate.deserialize(bytes);
++        try {
++            JsonNode n = MAPPER.readTree(new String(bytes, StandardCharsets.UTF_8));
++            Map<String, Object> claims = MAPPER.convertValue(n.path("claims"), Map.class);
++            ClaimsKafkaPrincipal p = new ClaimsKafkaPrincipal(n.path("type").asText(), n.path("name").asText(), claims);
++            p.tokenAuthenticated(n.path("tokenAuthenticated").asBoolean());
++            return p;
++        } catch (IOException e) {
++            throw new SerializationException("Failed to deserialize principal", e);
++        }
++    }
++}
+diff --git a/src/main/scala/org/openpolicyagent/kafka/OpaAuthorizer.scala b/src/main/scala/org/openpolicyagent/kafka/OpaAuthorizer.scala
+index c2550d0..0e7802a 100644
+--- a/src/main/scala/org/openpolicyagent/kafka/OpaAuthorizer.scala
++++ b/src/main/scala/org/openpolicyagent/kafka/OpaAuthorizer.scala
+@@ -199,11 +199,12 @@ class OpaAuthorizer extends Authorizer with LazyLogging {
+   private def doAuthorize(requestContext: AuthorizableRequestContext, action: Action) = {
+     // ensure we compare identical classes
+     val sessionPrincipal = requestContext.principal
+-    val principal =
+-      if (classOf[KafkaPrincipal] != sessionPrincipal.getClass)
+-        new KafkaPrincipal(sessionPrincipal.getPrincipalType, sessionPrincipal.getName)
+-      else
+-        sessionPrincipal
++    // ClaimsKafkaPrincipal is kept as is: its claims are sent to OPA and are part of the cache key
++    val principal = sessionPrincipal match {
++      case p: ClaimsKafkaPrincipal => p
++      case p if classOf[KafkaPrincipal] != p.getClass => new KafkaPrincipal(p.getPrincipalType, p.getName)
++      case p => p
++    }
+ 
+     val host = requestContext.clientAddress.getHostAddress
+ 
+@@ -283,6 +284,10 @@ class KafkaPrincipalSerializer() extends JsonSerializer[KafkaPrincipal] {
+     gen.writeStartObject()
+     gen.writeStringField("principalType", value.getPrincipalType())
+     gen.writeStringField("name", value.getName())
++    value match {
++      case c: ClaimsKafkaPrincipal => gen.writeObjectField("claims", c.getClaims)
++      case _                       =>
++    }
+     gen.writeEndObject()
+   }
+ }
+diff --git a/src/test/java/org/openpolicyagent/kafka/ClaimsPrincipalBuilderTest.java b/src/test/java/org/openpolicyagent/kafka/ClaimsPrincipalBuilderTest.java
+new file mode 100644
+index 0000000..20787fa
+--- /dev/null
++++ b/src/test/java/org/openpolicyagent/kafka/ClaimsPrincipalBuilderTest.java
+@@ -0,0 +1,31 @@
++package org.openpolicyagent.kafka;
++
++import static org.junit.Assert.assertEquals;
++
++import java.nio.charset.StandardCharsets;
++import java.util.Arrays;
++import java.util.Base64;
++import org.apache.kafka.common.security.auth.KafkaPrincipal;
++import org.junit.Test;
++
++public class ClaimsPrincipalBuilderTest {
++    private static String b64(String s) {
++        return Base64.getUrlEncoder().withoutPadding().encodeToString(s.getBytes(StandardCharsets.UTF_8));
++    }
++
++    @Test
++    public void decodesGroupsFromJwtPayload() {
++        String jwt = b64("{\"alg\":\"RS256\"}") + "." + b64("{\"groups\":[\"/TENANT/ABC\",\"/SEC/A1000\"]}") + ".sig";
++        assertEquals(Arrays.asList("/TENANT/ABC", "/SEC/A1000"), ClaimsPrincipalBuilder.decodeGroups(jwt));
++    }
++
++    @Test
++    public void claimsSurviveSerde() {
++        ClaimsPrincipalBuilder b = new ClaimsPrincipalBuilder();
++        ClaimsKafkaPrincipal p = new ClaimsKafkaPrincipal("User", "alice", java.util.Map.of("groups", Arrays.asList("/TENANT/ABC")));
++        KafkaPrincipal back = b.deserialize(b.serialize(p));
++        assertEquals(p, back);
++        KafkaPrincipal plain = new KafkaPrincipal("User", "bob");
++        assertEquals(plain, b.deserialize(b.serialize(plain)));
++    }
++}

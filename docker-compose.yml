@@ -1,0 +1,183 @@
+name: opa-kafka
+
+x-kafka-image: &kafka-image
+  image: opa-kafka/kafka:${KAFKA_VERSION}
+  build:
+    context: ./kafka
+    args:
+      KAFKA_VERSION: ${KAFKA_VERSION}
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION}
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USER}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      # Same issuer for browser and containers: keycloak.localhost (see network alias below)
+      KC_HOSTNAME: http://keycloak.localhost:8180
+      KC_HTTP_PORT: "8180"
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./keycloak/realm-corp.json:/opt/keycloak/data/import/realm-corp.json:ro
+    ports:
+      - "8180:8180"
+    networks:
+      default:
+        # Browsers and curl resolve *.localhost to 127.0.0.1 on the host; this alias makes
+        # the same URL work inside containers, so the issuer is identical everywhere.
+        aliases: [keycloak.localhost]
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  opa:
+    image: openpolicyagent/opa:${OPA_VERSION}
+    command:
+      - run
+      - --server
+      - --addr=:8181
+      - --config-file=/config/config.yaml
+      - --log-level=info
+      - --authorization=basic
+      - /policy
+      - /data
+    environment:
+      IDENTITY_MODE: ${IDENTITY_MODE}
+      KEYCLOAK_URL: ${KEYCLOAK_URL}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM}
+      OPA_READER_CLIENT_ID: ${OPA_READER_CLIENT_ID}
+      OPA_READER_CLIENT_SECRET: ${OPA_READER_CLIENT_SECRET}
+    volumes:
+      - ./opa/config.yaml:/config/config.yaml:ro
+      - ./opa/policy:/policy:ro
+      - ./opa/data:/data:ro
+    ports:
+      - "8181:8181"
+    healthcheck:
+      test: ["CMD", "/opa", "eval", "true"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  kafka:
+    <<: *kafka-image
+    hostname: kafka
+    environment:
+      IDENTITY_MODE: ${IDENTITY_MODE}
+      KEYCLOAK_URL: ${KEYCLOAK_URL}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM}
+      KAFKA_ADMIN_USER: ${KAFKA_ADMIN_USER}
+      KAFKA_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD}
+      KAFKA_CONTROLLER_PASSWORD: ${KAFKA_CONTROLLER_PASSWORD}
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    ports:
+      - "9092:9092"
+      - "9094:9094"
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      opa:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9091 --command-config /opt/kafka/config/clients/admin.properties >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 20s
+      retries: 30
+
+  kafka-init:
+    <<: *kafka-image
+    restart: "no"
+    entrypoint: ["/bin/bash", "/opt/kafka/bin/init-topics.sh"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  kafbat-ui:
+    image: ghcr.io/kafbat/kafka-ui:${KAFBAT_VERSION}
+    environment:
+      SPRING_CONFIG_ADDITIONAL-LOCATION: /config/config.yml,/config/roles.yml
+      UI_BACKEND_CLIENT_ID: ${UI_BACKEND_CLIENT_ID}
+      UI_BACKEND_CLIENT_SECRET: ${UI_BACKEND_CLIENT_SECRET}
+      KAFBAT_CLIENT_SECRET: ${KAFBAT_CLIENT_SECRET}
+      KEYCLOAK_URL: ${KEYCLOAK_URL}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM}
+      JAVA_OPTS: -Dorg.apache.kafka.sasl.oauthbearer.allowed.urls=${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/protocol/openid-connect/token
+    volumes:
+      - ./ui/kafbat:/config:ro
+    ports:
+      - "8281:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  akhq:
+    image: tchiotludo/akhq:${AKHQ_VERSION}
+    environment:
+      MICRONAUT_CONFIG_FILES: /app/application.yml
+      UI_BACKEND_CLIENT_ID: ${UI_BACKEND_CLIENT_ID}
+      UI_BACKEND_CLIENT_SECRET: ${UI_BACKEND_CLIENT_SECRET}
+      AKHQ_CLIENT_SECRET: ${AKHQ_CLIENT_SECRET}
+      KEYCLOAK_URL: ${KEYCLOAK_URL}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM}
+      JAVA_OPTS: -Dorg.apache.kafka.sasl.oauthbearer.allowed.urls=${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/protocol/openid-connect/token
+    volumes:
+      - ./ui/akhq/application.yml:/app/application.yml:ro
+    ports:
+      - "8282:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # Klaw (governance portal). Kafka access: SCRAM user `klaw` on kafka:9094 (LOCAL). UI: http://localhost:8283 (Keycloak SSO). See ui/klaw/README.md for the one-time setup.
+  klaw-cluster-api:
+    image: aivenoy/klaw-cluster-api:${KLAW_VERSION}
+    environment:
+      KLAW_CLUSTERAPI_ACCESS_BASE64_SECRET: ${KLAW_CLUSTERAPI_SECRET}
+    volumes:
+      - ./ui/klaw/cluster-api.properties:/config/application.properties:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  klaw-core:
+    image: aivenoy/klaw-core:${KLAW_VERSION}
+    environment:
+      KLAW_CLUSTERAPI_ACCESS_BASE64_SECRET: ${KLAW_CLUSTERAPI_SECRET}
+      KLAW_CLIENT_SECRET: ${KLAW_CLIENT_SECRET}
+      KEYCLOAK_URL: ${KEYCLOAK_URL}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM}
+    volumes:
+      - ./ui/klaw/core.properties:/config/application.properties:ro
+      - klaw-data:/data
+    ports:
+      - "8283:9097"
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      klaw-cluster-api:
+        condition: service_started
+
+  # Client toolbox for scripts/e2e.sh: docker compose run --rm toolbox
+  toolbox:
+    <<: *kafka-image
+    profiles: ["tools"]
+    entrypoint: ["/bin/bash"]
+    command: ["/scripts/e2e.sh"]
+    environment:
+      KEYCLOAK_URL: ${KEYCLOAK_URL}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM}
+      KCADMIN_USER: ${KEYCLOAK_ADMIN_USER}
+      KCADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KAFKA_OPTS: -Dorg.apache.kafka.sasl.oauthbearer.allowed.urls=${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/protocol/openid-connect/token
+    volumes:
+      - ./scripts:/scripts:ro
+
+volumes:
+  kafka-data:
+  klaw-data:

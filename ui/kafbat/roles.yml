@@ -1,0 +1,84 @@
+# Kafbat UI v1.5.0 RBAC.
+#
+# HOW MATCHING WORKS (verified in v1.5.0 source: Role.java, Subject.java, OauthAuthorityExtractor.java,
+# AccessControlService.getUserPermissions): a user gets a role if ANY ONE of its `subjects` matches
+# (OR). The effective permissions are the UNION of all matched roles. There is no AND across
+# subjects/roles, no templating of `value` from token claims, and no deny rules. Therefore
+# "/TENANT/ABC AND /SEC/A1000" cannot be expressed, and "TENANT_ADMIN of tenant ABC" cannot be
+# expressed either.
+#
+# CONSEQUENCES (known gaps):
+#  * SEC levels are NOT enforced in Kafbat: any member of /TENANT/ABC sees all ABC.* topics
+#    (ABC.A1000.*, ABC.A2000.*, ABC.A3000.*), regardless of /SEC/* groups. Tenant isolation holds.
+#  * /ROLE/TENANT_ADMIN grants nothing here: no topic create/delete/config edit for tenant admins
+#    (granting it would have to be global across tenants).
+#  * Only PLATFORM_ADMIN can create/delete topics or edit configs.
+#
+# CORP-SIDE WORKAROUND for exact levels / tenant admin: have Keycloak emit combined groups, e.g.
+# /SCOPE/ABC.A1000, /SCOPE/ABC.A2000, /SCOPE/ABC.ADMIN, and add one role per combination:
+#   - name: "ABC-A1000"
+#     subjects: [{provider: oauth, type: role, value: "/SCOPE/ABC.A1000"}]
+#     permissions: [{resource: topic, value: "^ABC\\.A1000\\..*", actions: [view, messages_read, messages_produce]}]
+# (An alternative for small setups: `type: user` subjects listing usernames per role.)
+#
+# Each role needs `clusters` (cluster names from config.yml). Subject `value` is matched
+# case-insensitively as a literal unless `isRegex: true`. Permission `value` is a regex (full match).
+rbac:
+  roles:
+    - name: "platform-admin"
+      clusters: [ local ]
+      subjects:
+        - provider: oauth
+          type: role
+          value: "/ROLE/PLATFORM_ADMIN"
+      permissions:
+        - resource: applicationconfig
+          actions: all
+        - resource: clusterconfig
+          actions: all
+        - resource: topic
+          value: ".*"
+          actions: all
+        - resource: consumer
+          value: ".*"
+          actions: all
+        - resource: schema
+          value: ".*"
+          actions: all
+        - resource: connect
+          value: ".*"
+          actions: all
+        - resource: ksql
+          actions: all
+        - resource: acl
+          actions: all
+        - resource: audit
+          actions: all
+
+    - name: "tenant-ABC"
+      clusters: [ local ]
+      subjects:
+        - provider: oauth
+          type: role
+          value: "/TENANT/ABC"
+      permissions:
+        - resource: topic
+          value: "ABC\\..*"
+          actions: [ view, messages_read, messages_produce ]
+        - resource: consumer
+          value: "ABC\\..*"
+          actions: [ view ]
+
+    - name: "tenant-XYZ"
+      clusters: [ local ]
+      subjects:
+        - provider: oauth
+          type: role
+          value: "/TENANT/XYZ"
+      permissions:
+        - resource: topic
+          value: "XYZ\\..*"
+          actions: [ view, messages_read, messages_produce ]
+        - resource: consumer
+          value: "XYZ\\..*"
+          actions: [ view ]

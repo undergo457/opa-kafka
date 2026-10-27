@@ -1,0 +1,5 @@
+{
+  "local-abc-batch": {"tenant": "ABC", "sec_levels": ["A1000", "A2000"], "roles": []},
+  "local-xyz-etl": {"tenant": "XYZ", "sec_levels": ["A1000"], "roles": []},
+  "klaw": {"tenant": null, "sec_levels": [], "roles": ["PLATFORM_ADMIN"]}
+}

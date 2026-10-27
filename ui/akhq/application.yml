@@ -1,0 +1,126 @@
+# AKHQ 0.28.0 -- loaded via MICRONAUT_CONFIG_FILES=/app/application.yml (merged over the image defaults).
+# Env placeholders (${VAR}) are resolved by Micronaut from the container environment.
+micronaut:
+  security:
+    enabled: true
+    authentication: cookie
+    # OIDC login against Keycloak (authorization code flow). Callback: /oauth/callback/keycloak
+    oauth2:
+      enabled: true
+      clients:
+        keycloak:
+          client-id: akhq
+          client-secret: ${AKHQ_CLIENT_SECRET}
+          openid:
+            issuer: ${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}
+    token:
+      jwt:
+        signatures:
+          secret:
+            generator:
+              # DEMO ONLY: signs the AKHQ session cookie (>= 256 bit). Change for anything real.
+              secret: "demo-only-akhq-jwt-secret-please-change-me-0123456789abcdef0123456789abcdef"
+
+akhq:
+  connections:
+    local:
+      properties:
+        bootstrap.servers: "kafka:9092"
+        security.protocol: SASL_PLAINTEXT
+        sasl.mechanism: OAUTHBEARER
+        sasl.login.callback.handler.class: org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler
+        sasl.oauthbearer.token.endpoint.url: ${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/protocol/openid-connect/token
+        # Service account `kafka-ui-backend` (/ROLE/PLATFORM_ADMIN): sees everything on Kafka;
+        # per-user filtering is done by AKHQ itself using the claims returned from OPA.
+        sasl.jaas.config: >-
+          org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required
+          clientId="${UI_BACKEND_CLIENT_ID}" clientSecret="${UI_BACKEND_CLIENT_SECRET}";
+
+  security:
+    # Group applied to everybody, including anonymous. Must NOT exist in `groups` => no access.
+    # (The image default is `admin`, so this override is essential.)
+    default-group: no-roles
+
+    # Roles are resource/action sets; the *patterns* (regex on topic / consumer group name)
+    # come per user from OPA in the claim response. Role names must match OPA's output.
+    roles:
+      topic-read-write:      # view topics + messages, produce messages
+        - resources: [ "TOPIC" ]
+          actions: [ "READ", "READ_CONFIG" ]
+        - resources: [ "TOPIC_DATA" ]
+          actions: [ "READ", "CREATE" ]
+      topic-tenant-admin:    # create/delete topics, edit config, delete records (only within OPA patterns)
+        - resources: [ "TOPIC" ]
+          actions: [ "READ", "CREATE", "UPDATE", "DELETE", "READ_CONFIG", "ALTER_CONFIG" ]
+        - resources: [ "TOPIC_DATA" ]
+          actions: [ "READ", "CREATE", "DELETE" ]
+      group-read:            # view consumer groups (pattern ^<TENANT>\..*)
+        - resources: [ "CONSUMER_GROUP" ]
+          actions: [ "READ" ]
+      platform-admin:        # everything
+        - resources: [ "TOPIC", "TOPIC_DATA", "CONSUMER_GROUP", "CONNECT_CLUSTER", "CONNECTOR", "SCHEMA", "NODE", "ACL", "KSQLDB" ]
+          actions: [ "READ", "CREATE", "UPDATE", "DELETE", "UPDATE_OFFSET", "DELETE_OFFSET", "READ_CONFIG", "ALTER_CONFIG", "DELETE_VERSION", "UPDATE_STATE", "EXECUTE" ]
+
+    # Ask OPA for the claims. POST body = ClaimRequest JSON; response = {"groups": {name: [{role, patterns, clusters}]}}.
+    #
+    # The built-in `akhq.security.rest` provider is NOT usable with OIDC in AKHQ 0.28.0: its declarative
+    # HTTP client blocks, and the OIDC callback runs on a Netty event-loop thread, so every login fails with
+    # "Exception from ClaimProvider RestApiClaimProvider$Intercepted: block()/blockFirst()/blockLast() are
+    # blocking, which is not supported in thread default-eventLoopGroup-1-N" (UI: /ui/login/failed).
+    # Workaround: the Groovy claim provider does the same POST to OPA with plain java.net (no Reactor).
+    # NOTE: no "$" + "{" sequences in the script (Micronaut would treat them as placeholders).
+    groovy:
+      enabled: true
+      file: |
+        package org.akhq.utils
+
+        import groovy.json.JsonOutput
+        import groovy.json.JsonSlurper
+        import org.akhq.configs.security.Group
+        import org.akhq.models.security.ClaimProvider
+        import org.akhq.models.security.ClaimRequest
+        import org.akhq.models.security.ClaimResponse
+
+        class OpaClaimProvider implements ClaimProvider {
+            @Override
+            ClaimResponse generateClaim(ClaimRequest request) {
+                def body = JsonOutput.toJson([providerType: request.providerType?.toString(),
+                                              providerName: request.providerName,
+                                              username    : request.username,
+                                              groups      : request.groups ?: []])
+                def conn = (HttpURLConnection) new URL("http://opa:8181/v0/data/akhq/claims").openConnection()
+                conn.connectTimeout = 3000
+                conn.readTimeout = 5000
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.withWriter("UTF-8") { it << body }
+                if (conn.responseCode != 200) {
+                    // fail closed: no groups => no access
+                    return ClaimResponse.builder().groups([:]).build()
+                }
+                def json = new JsonSlurper().parse(conn.inputStream, "UTF-8")
+                def groups = [:]
+                (json.groups ?: [:]).each { String name, List grants ->
+                    groups[name] = grants.collect { g ->
+                        def grp = new Group()
+                        grp.role = g.role
+                        grp.patterns = g.patterns as List<String>
+                        grp.clusters = g.clusters as List<String>
+                        grp
+                    }
+                }
+                return ClaimResponse.builder().groups(groups).build()
+            }
+        }
+
+    # OIDC provider settings. group mapping is NOT used (the REST claim provider is @Primary);
+    # username/groups fields feed the ClaimRequest sent to OPA.
+    oidc:
+      enabled: true
+      providers:
+        keycloak:
+          label: "Login with Keycloak"
+          username-field: preferred_username
+          groups-field: groups
+          default-group: no-roles

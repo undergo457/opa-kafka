@@ -1,0 +1,35 @@
+# Kafbat UI v1.5.0 -- loaded via SPRING_CONFIG_ADDITIONAL-LOCATION=/config/config.yml,/config/roles.yml
+# ${VAR} placeholders are Spring property placeholders resolved from the container environment.
+kafka:
+  clusters:
+    - name: local
+      bootstrapServers: kafka:9092
+      properties:
+        security.protocol: SASL_PLAINTEXT
+        sasl.mechanism: OAUTHBEARER
+        sasl.login.callback.handler.class: org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler
+        sasl.oauthbearer.token.endpoint.url: ${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/protocol/openid-connect/token
+        # Service account kafka-ui-backend (/ROLE/PLATFORM_ADMIN) -- all end users share this Kafka identity;
+        # per-user access is enforced by the UI's RBAC (roles.yml), NOT by Kafka.
+        sasl.jaas.config: >-
+          org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required
+          clientId="${UI_BACKEND_CLIENT_ID}" clientSecret="${UI_BACKEND_CLIENT_SECRET}";
+
+auth:
+  type: OAUTH2
+  oauth2:
+    client:
+      keycloak:                      # registration id -> redirect /login/oauth2/code/keycloak
+        provider: keycloak
+        client-id: kafbat-ui
+        client-secret: ${KAFBAT_CLIENT_SECRET}
+        client-name: Keycloak
+        scope: openid,profile,email
+        authorization-grant-type: authorization_code
+        issuer-uri: ${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}
+        user-name-attribute: preferred_username
+        custom-params:
+          # NOTE: `type` must be `oauth` (not `keycloak`): the RBAC extractor is only selected when
+          # provider or custom-params.type equals "oauth" (OauthAuthorityExtractor.isApplicable).
+          type: oauth
+          roles-field: groups        # claim whose values are matched against `subjects: type: role`
